@@ -5,7 +5,6 @@
 
 #TODO:
 # HIGH PRIORITY
-# -add mode for displaying stats for particular bot
 # -add more ranking models (openskill?)
 # -find a good ranking model for fixed-skill bots
 # -add a bot having only an executable? (allows for bots without source code / in a different language)
@@ -15,11 +14,11 @@
 # -add option for updating model source (essentially BOT_REMOVE+BOT_ADD)?
 # -add progress bar when recalculating rating?
 # -auto reduce number of bots (greedily remove a bot and see how it affects the overall ranking (minimize MSE?))
+# -add error checking to CG play_game.py (file not existing & problem with parsing JSON)
 
 # LOW PRIORITY
 # -choose_match: update matchmaking (more priority to top bots)
 # -worker error shouldn't immediately interrupt main thread (small chance for corrupting results)
-# -add support for n-player games 
 # -wrapper for \r printing
 # -rename *.db to *.bots?
 
@@ -29,7 +28,7 @@
 # -add an option to update default config? (psyleague config -> psyleague config new)
 # -add option to use a different config? 
 
-__version__ = '0.3.1'
+__version__ = '0.4.1'
 
 import signal
 import time
@@ -121,12 +120,12 @@ class Bot:
 
     
 class Game:
-    def __init__(self, p1=None, p2=None, rank1=None, rank2=None, error1=0, error2=0, *, str=None):
-        self.players = [p1, p2]
-        self.ranks = [rank1, rank2]
-        self.errors = [error1, error2]
+    def __init__(self, players=None, ranks=None, errors=None, *, str=None):
+        self.players = players
+        self.ranks = ranks
+        self.errors = errors
         self.test_data = {}
-        self.player_data = [{}, {}]
+        self.player_data = [{} for _ in range(cfg['n_players'])]
         if str:
             try:
                 data = json.loads(str)
@@ -148,7 +147,7 @@ class Game:
 
 def load_config(path: str) -> Dict[str, Any]:
     with open(path, 'r') as f:
-        return toml.load(f);
+        return toml.load(f)
     
 lock_args = {'timeout': 2.0, 'check_interval': 0.02}
     
@@ -214,14 +213,13 @@ def update_ranking(bots: Dict[str, Bot], games: Union[List[Game], Game]) -> None
 
     for game in games:
         if cfg['model'] == 'trueskill':
-            ratings = ts.rate([[bots[game.players[0]].to_ts()], [bots[game.players[1]].to_ts()]], ranks=[game.ranks[0], game.ranks[1]])
-            bots[game.players[0]].update(ratings[0][0])
-            bots[game.players[1]].update(ratings[1][0])
+            ratings = ts.rate([(bots[player].to_ts(), ) for player in game.players], ranks=game.ranks)
+            for i, player in enumerate(game.players):
+                bots[player].update(ratings[i][0])
             
-        bots[game.players[0]].games += 1
-        bots[game.players[1]].games += 1
-        bots[game.players[0]].errors += game.errors[0]
-        bots[game.players[1]].errors += game.errors[1]
+        for i, player in enumerate(game.players):
+            bots[player].games += 1
+            bots[player].errors += game.errors[i]
 
 
 def recalculate_ranking(bots: Dict[str, Bot], games: List[Game]) -> Dict[str, Bot]:
@@ -233,16 +231,25 @@ def recalculate_ranking(bots: Dict[str, Bot], games: List[Game]) -> Dict[str, Bo
 def play_games(bots: List[str], verbose: bool=False) -> Union[Game, List[Game]]:
     # TODO: add error handling?
     cmd = cfg['cmd_play_game']
+    if '%ALL_PLAYERS%' in cmd:
+        words = cmd.split()
+        for i, word in enumerate(words):
+            if '%ALL_PLAYERS%' in word:
+                words[i] = ' '.join([words[i].replace('%ALL_PLAYERS%', f'%P{j+1}%') for j in range(cfg['n_players'])])
+        cmd = ' '.join(words)
+        
     cmd = cmd.replace('%DIR%', cfg['dir_bots'])
-    cmd = cmd.replace('%P1%', bots[0])
-    cmd = cmd.replace('%P2%', bots[1])
+    for i in range(4):
+        tag = f'%P{i+1}%'
+        if tag in cmd:
+            cmd = cmd.replace(tag, bots[i])
     
     if verbose:
         print(f'Playing Game: {cmd}')
     
-    if os.name == 'nt':
+    if os.name == 'nt': # windows
         task = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-    else:
+    else: 
         task = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
             
     if task.returncode:
@@ -268,14 +275,13 @@ def play_games(bots: List[str], verbose: bool=False) -> Union[Game, List[Game]]:
         return [Game(str=json.dumps(d)) for d in data]
 
 
-# TODO: restore proper matchmaking 
 def choose_match(bots: Dict[str, Bot]) -> List[str]:
     l_bots = [b for b in bots.values() if b.active]
 
-    if len(l_bots) < 2: 
-        return None
+    if len(l_bots) < cfg['n_players']: 
+        return None    
         
-    # find p1
+    # find first player
     min_bots = [b for b in l_bots if b.games < cfg['mm_min_matches']]
     selected_bot = None
     if len(min_bots) and random.random() < cfg['mm_min_matches_preference']:
@@ -283,13 +289,20 @@ def choose_match(bots: Dict[str, Bot]) -> List[str]:
     else:
         p1 = random.choice(l_bots)
         
-    # find p2
+    # find remaining players
     while True:
-        p2 = random.choice(l_bots)
-        if p1.name != p2.name:
+        players = [p1.name]
+        for _ in range(cfg['n_players'] - 1):
+            while True:
+                p = random.choice(l_bots).name
+                if p not in players:
+                    players.append(p)
+                    break   
+        if any([p != p1 for p in players]):
             break
    
-    return [p1.name, p2.name] if random.random() < 0.5 else [p2.name, p1.name]
+    random.shuffle(players)
+    return players
 
 #endregion
 
@@ -375,10 +388,7 @@ def mode_run() -> None:
                         del bots[name]
                         games = load_all_games()
                         for g in games:
-                            if g.players[0] == name:
-                                g.players[0] = new_name
-                            if g.players[1] == name:
-                                g.players[1] = new_name
+                            g.players = [s if s != name else new_name for s in g.players]
                         save_all_game(games)
                     save_db(bots)
                 elif msg_type == 'STOP_BOT':
@@ -390,7 +400,7 @@ def mode_run() -> None:
                     games = load_all_games()
                     games_no = len(games)
                     name = a[1]
-                    games = [g for g in games if g.players[0] != name and g.players[1] != name]
+                    games = [g for g in games if name not in g.players]
                     print(f'Removed {games_no - len(games)} games')
                     del bots[name]
                     print('Recalculating ranking')
@@ -415,9 +425,9 @@ def mode_run() -> None:
                 while True:
                     game = results_queue.get(block=False)
                     if args.verbose:
-                        print(f'Processing result: {game.players[0]} vs {game.players[1]}, outcome: {game.ranks[0]} {game.ranks[1]}')
-                    if game.players[0] not in bots or game.players[1] not in bots:
-                        print(f'Warning: Unknown bot in game: {game.players[0]} vs {game.players[1]}; skipping game')
+                        print(f'Processing result: {game.players}, outcome: {game.ranks}')
+                    if any([player not in bots for player in game.players]):
+                        print(f'Warning: Unknown bot in game: {game.players}; skipping game')
                         continue
                     add_game(game)
                     update_ranking(bots, game)
@@ -457,6 +467,7 @@ def mode_run() -> None:
             worker.join()
     except:
         os._exit(1)
+
 
 def mode_bot() -> None:
     if args.cmd == 'add':
@@ -662,28 +673,31 @@ def mode_info() -> None:
 
     ranking = sorted(bots.values(), key=lambda b: b.mu-3*b.sigma, reverse=True)
 
-    wins = {b.name: 0 for b in ranking}
-    losses = {b.name: 0 for b in ranking}
-    draws = {b.name: 0 for b in ranking}
+    enemy_bots = [b for b in ranking if b.name != args.name]
+
+    wins = {b.name: 0 for b in enemy_bots}
+    losses = {b.name: 0 for b in enemy_bots}
+    draws = {b.name: 0 for b in enemy_bots}
+    
     for game in games:
-        if game.players[0] == args.name:
-            wins[game.players[1]] = wins.get(game.players[1], 0) + game.ranks[1]
-            losses[game.players[1]] = losses.get(game.players[1], 0) + game.ranks[0]
-            draws[game.players[1]] = draws.get(game.players[1], 0) + (1 - game.ranks[0] - game.ranks[1])
-        if game.players[1] == args.name:
-            wins[game.players[0]] = wins.get(game.players[0], 0) + game.ranks[0]
-            losses[game.players[0]] = losses.get(game.players[0], 0) + game.ranks[1]
-            draws[game.players[0]] = draws.get(game.players[0], 0) + (1 - game.ranks[0] - game.ranks[1])
+        for i, p1 in enumerate(game.players):
+            if p1 == args.name:
+                for j, p2 in enumerate(game.players):
+                    if i == j:
+                        continue
+                    wins[p2]   += int(game.ranks[i]  < game.ranks[j])
+                    losses[p2] += int(game.ranks[i]  > game.ranks[j])
+                    draws[p2]  += int(game.ranks[i] == game.ranks[j])
 
     headers = ['Pos', 'Name', 'Score', '%', 'Wins', 'Losses', 'Draws']
     table = []
-    table.append(list(range(1, 1+len(ranking))))
-    table.append([b.name for b in ranking])
-    table.append([b.mu-3*b.sigma for b in ranking])
-    table.append([(wins[b.name] + draws[b.name]*0.5) / (wins[b.name] + losses[b.name] + draws[b.name]) * 100 if wins[b.name] + losses[b.name] + draws[b.name] else 0 for b in ranking])
-    table.append([wins[b.name] for b in ranking])
-    table.append([losses[b.name] for b in ranking])
-    table.append([draws[b.name] for b in ranking])
+    table.append(list(range(1, 1+len(enemy_bots))))
+    table.append([b.name for b in enemy_bots])
+    table.append([b.mu-3*b.sigma for b in enemy_bots])
+    table.append([(wins[b.name] + draws[b.name]*0.5) / (wins[b.name] + losses[b.name] + draws[b.name]) * 100 if wins[b.name] + losses[b.name] + draws[b.name] else 0 for b in enemy_bots])
+    table.append([wins[b.name] for b in enemy_bots])
+    table.append([losses[b.name] for b in enemy_bots])
+    table.append([draws[b.name] for b in enemy_bots])
 
     table = list(zip(*table)) #transpose
         
@@ -691,6 +705,7 @@ def mode_info() -> None:
         tabulate.MIN_PADDING = 0
 
     print(tabulate.tabulate(table, headers=headers, floatfmt='.3f', colalign=['right', 'left'] + ['decimal']*(len(headers)-2)))
+
 
 def mode_test() -> None:
     bots = load_db()

@@ -1,5 +1,5 @@
 from setuptools import setup
-__version__ = '0.3.1'
+__version__ = '0.4.1'
 
 setup(
     name = 'psyleague',

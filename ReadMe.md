@@ -15,7 +15,7 @@ You can see the latest changes in the [changelog.txt](https://github.com/FakePsy
 - All data is stored in a human-readable format
 - Easy way of adding metadata to your games and the display those stats on the leaderboard; it also allows for rating recalculation on a specific subset of games
 - Should work with all programming languages and all possible platforms
-- [Coming in 0.4.0?] Support for different ranking models
+- [Coming in 0.5.0?] Support for different ranking models
 
 
 ## Quick Setup Guide
@@ -23,6 +23,7 @@ You can see the latest changes in the [changelog.txt](https://github.com/FakePsy
 - Create a play_game script that is invoked every time psyleague wants to run a new game. This is usually either a wrapper on a provided referee or your own game simulator. Please see [this example](#codingame-play_game-script) for explanation about the JSON format.
 - Run `psyleague config` in your contest directory to create a new config file
 - In `psyleague.cfg` you have to modify `cmd_bot_setup` and `cmd_play_game`. `cmd_bot_setup` is executed immediately when you add a new bot. `cmd_play_game` is executed when `psyleague` wants to play a single game. %DIR% -> `dir_bots` (from config), %NAME% -> `BOT_NAME`, %SRC% -> `SOURCE` (or `BOT_NAME` if `SOURCE` was not provided), %P1% & %P2% -> `BOT_NAME` of the player 1 & player 2 bots.
+- If your game has more than 2 players, you should change `n_players` in the config.
 - Run `psyleague run` in a terminal - this is the "server" part that automatically plays games. In order to kill it, use keyboard interrupt (Ctrl+C).
 - In a different terminal, start adding bots by running `psyleague bot add BOT_NAME -s SOURCE` to add a new bot to the league. As soon as you have 2 bots added, `psyleague run` will start playing games.
 - Run `psyleague show` to see the current leaderboard
@@ -43,20 +44,19 @@ if __name__ == '__main__':
     f, log_file = tempfile.mkstemp(prefix='log_')
     os.close(f)
     seed = random.randrange(0, 2**31)
-    cmd = f'java -jar referee.jar -p1 "{sys.argv[1]}" -p2 "{sys.argv[2]}" -d seed={seed} -l "{log_file}"'
-    task = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    output = task.stdout.decode('UTF-8').split('\n')
+    n_players = len(sys.argv) - 1
+    cmd = 'java -jar referee.jar' + ''.join([f' -p{i} "{sys.argv[i]}"' for i in range(1, n_players+1)]) + f' -d seed={seed} -l "{log_file}"'
+    task = subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with open(log_file, 'r') as f:
         json_log = json.load(f)
     os.remove(log_file)
-    p1_score = json_log['scores']['0']
-    p2_score = json_log['scores']['1']
+    p_scores = [int(json_log['scores'][str(i)]) for i in range(n_players)]
     rv = {}
-    rv['ranks'] = [int(p1_score < p2_score), int(p2_score < p1_score)]
-    rv['errors'] = [int(p1_score < 0), int(p2_score < 0)]
+    rv['ranks'] = [sum([int(p_score < p2_score) for p2_score in p_scores]) for p_score in p_scores] # assumes higher score is better
+    rv['errors'] = [int(p_score < 0) for p_score in p_scores] # assumes negative score means error
     rv['test_data'] = {'seed': seed}
-    rv['player_data'] = [{}, {}]
-    for player, key in enumerate(['0', '1']):
+    rv['player_data'] = [{} for _ in range(n_players)]
+    for player, key in enumerate([str(i) for i in range(n_players)]):
         for data in json_log['errors'][key]:
             if not data: continue
             for line in [line.strip() for line in data.split('\n')]:
@@ -96,6 +96,5 @@ TBD
 - **Most of the referees for CodinGame detect if your bot goes above allowed time for each turn. If you spawn too many workers your bots will start timing out randomly.**
 - Config file is read only once at the startup. If you have updated config file, you have to restart `psyleague run` to reflect the changes
 - You can modify `psyleague.db` to make direct changes to the bots/stats, but don't do that while `psyleague run` is running. In order to reset everything, it's enough to delete `psyleague.db` & `psyleague.games`.
-- Currently only 2-player games are supported
 - If you want to see the list of planned changes, see [the top of the source file](https://github.com/FakePsyho/psyleague/blob/main/psyleague/psyleague.py)
 
