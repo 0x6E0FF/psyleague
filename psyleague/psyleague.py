@@ -41,6 +41,7 @@ import os.path
 import subprocess
 import queue
 import traceback
+import sqlite3
 from datetime import datetime
 from threading import Thread
 from typing import List, Dict, Tuple, Any, Union
@@ -85,7 +86,72 @@ class RollingStat:
         while len(self.data) and self.data[0] + self.window_length < t:
             del self.data[0]
         return len(self.data)
-    
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+        self._conn = None
+        self._init_db()
+
+    @property
+    def conn(self):
+        if self._conn is None:
+            self._conn = sqlite3.connect(self.path, timeout=10.0)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+        return self._conn
+
+    def _init_db(self):
+        # Check if we need to migrate or just init
+        is_new = not os.path.exists(self.path) or os.path.getsize(self.path) == 0
+        if not is_new:
+            # Check if it's an SQLite file
+            with open(self.path, 'rb') as f:
+                header = f.read(16)
+                if header != b'SQLite format 3\x00':
+                    # This is an old text file, migration will handle it
+                    return
+
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS bots (
+                name TEXT PRIMARY KEY,
+                description TEXT,
+                mu REAL,
+                sigma REAL,
+                games INTEGER,
+                errors INTEGER,
+                active INTEGER,
+                cdate TEXT
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS games (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                test_data TEXT,
+                player_data TEXT,
+                cdate TEXT
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS game_players (
+                game_id INTEGER,
+                bot_name TEXT,
+                rank INTEGER,
+                error INTEGER,
+                player_index INTEGER,
+                FOREIGN KEY (game_id) REFERENCES games (id) ON DELETE CASCADE
+            )
+        """)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_game_players_game_id ON game_players(game_id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_game_players_bot_name ON game_players(bot_name)")
+        self.conn.commit()
+
+    def close(self):
+        if self._conn:
+            self._conn.close()
+            self._conn = None
+
 
 #region Container classes
 
@@ -104,6 +170,13 @@ class Bot:
     def from_str(cls, input):
         a = [s.strip() for s in input.split(':')]
         return cls(a[0], a[1], float(a[2]), float(a[3]), int(a[4]), int(a[5]), int(a[6]), datetime.strptime(a[7], '%Y-%m-%d %H-%M-%S'))
+
+    @classmethod
+    def from_row(cls, row):
+        return cls(row[0], row[1], row[2], row[3], row[4], row[5], row[6], datetime.strptime(row[7], '%Y-%m-%d %H-%M-%S'))
+
+    def to_row(self):
+        return (self.name, self.description, self.mu, self.sigma, self.games, self.errors, self.active, self.cdate.strftime("%Y-%m-%d %H-%M-%S"))
         
     def __repr__(self):
         return f'{self.name} : {self.description} : {self.mu} : {self.sigma} : {self.games} : {self.errors} : {self.active} : {self.cdate.strftime("%Y-%m-%d %H-%M-%S")}'
@@ -125,7 +198,8 @@ class Game:
         self.ranks = ranks
         self.errors = errors
         self.test_data = {}
-        self.player_data = [{} for _ in range(cfg['n_players'])]
+        self.player_data = [{} for _ in range(cfg['n_players'] if cfg else 2)]
+        self.cdate = datetime.now()
         if str:
             try:
                 data = json.loads(str)
@@ -137,9 +211,33 @@ class Game:
             self.errors = data['errors']
             self.test_data = {k: try_str_to_numeric(v) for k, v in data['test_data'].items()}
             self.player_data = [{k: try_str_to_numeric(v) for k, v in d.items()} for d in data['player_data']]
+            if 'cdate' in data:
+                self.cdate = datetime.strptime(data['cdate'], '%Y-%m-%d %H-%M-%S')
             
     def __repr__(self):
-        return json.dumps(self.__dict__)
+        d = self.__dict__.copy()
+        d['cdate'] = self.cdate.strftime("%Y-%m-%d %H-%M-%S")
+        return json.dumps(d)
+
+    def to_db_rows(self):
+        game_row = (json.dumps(self.test_data), json.dumps(self.player_data), self.cdate.strftime("%Y-%m-%d %H-%M-%S"))
+        player_rows = []
+        for i in range(len(self.players)):
+            player_rows.append((self.players[i], self.ranks[i], self.errors[i], i))
+        return game_row, player_rows
+
+    @classmethod
+    def from_db_rows(cls, game_id, test_data, player_data, cdate, player_rows):
+        # player_rows: list of (bot_name, rank, error, player_index)
+        player_rows.sort(key=lambda x: x[3]) # sort by player_index
+        players = [r[0] for r in player_rows]
+        ranks = [r[1] for r in player_rows]
+        errors = [r[2] for r in player_rows]
+        g = cls(players, ranks, errors)
+        g.test_data = json.loads(test_data)
+        g.player_data = json.loads(player_data)
+        g.cdate = datetime.strptime(cdate, '%Y-%m-%d %H-%M-%S')
+        return g
         
 #endregion    
 
@@ -150,9 +248,65 @@ def load_config(path: str) -> Dict[str, Any]:
         return toml.load(f)
     
 lock_args = {'timeout': 2.0, 'check_interval': 0.02}
+db = None
+
+def get_db():
+    global db
+    if db is None:
+        db = Database(cfg['file_db'])
+    return db
+
+def migrate_if_needed():
+    path = cfg['file_db']
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return
+
+    with open(path, 'rb') as f:
+        header = f.read(16)
+        if header == b'SQLite format 3\x00':
+            return
+
+    print("Migrating text database to SQLite...")
     
+    # Backup old files
+    shutil.copy(path, path + ".bak")
+    if os.path.exists(cfg['file_games']):
+        shutil.copy(cfg['file_games'], cfg['file_games'] + ".bak")
+
+    # Load old data
+    old_lock_args = {'timeout': 10.0, 'check_interval': 0.05}
+    with portalocker.Lock(path, 'r', **old_lock_args) as f:
+        data = f.readlines()
+    old_bots = [Bot.from_str(line.strip()) for line in data]
+    
+    old_games = []
+    if os.path.exists(cfg['file_games']):
+        with portalocker.Lock(cfg['file_games'], 'r', **old_lock_args) as f:
+            data = f.readlines()
+        old_games = [Game(str=s.strip()) for s in data]
+
+    # Remove old file to start fresh with SQLite
+    global db
+    if db:
+        db.close()
+    db = None
+    os.remove(path)
+    
+    # Initialize new DB
+    new_db = get_db()
+    
+    # Insert bots
+    save_db({b.name: b for b in old_bots})
+    
+    # Insert games
+    for g in old_games:
+        add_game(g)
+    
+    print(f"Migration complete. {len(old_bots)} bots and {len(old_games)} games migrated.")
+    print(f"Old files backed up as {path}.bak and {cfg['file_games']}.bak")
+
 def log(*args) -> None:
-    with portalocker.Lock(cfg['file_log'], 'a', **lock_args) as f:
+    with open(cfg['file_log'], 'a') as f:
         dt = datetime.now().replace(microsecond=0)
         f.write('[' + str(dt) + '] ' + ' '.join(map(str, args)) + '\n')
 
@@ -169,34 +323,68 @@ def receive_msgs() -> List[str]:
         return [s.strip() for s in msgs]
         
 def add_game(game: Game) -> None:
-    with portalocker.Lock(cfg['file_games'], 'a', **lock_args) as f:
-        f.write(str(game) + '\n')
+    conn = get_db().conn
+    game_row, player_rows = game.to_db_rows()
+    cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO games (test_data, player_data, cdate) VALUES (?, ?, ?)", game_row)
+        game_id = cur.lastrowid
+        for p_row in player_rows:
+            cur.execute("INSERT INTO game_players (game_id, bot_name, rank, error, player_index) VALUES (?, ?, ?, ?, ?)", (game_id,) + p_row)
+        conn.commit()
+    except sqlite3.IntegrityError as e:
+        conn.rollback()
+    except Exception as e:
+        conn.rollback()
         
 def load_all_games() -> List[Game]:
-    if not os.path.exists(cfg['file_games']):
-        return []
-    with portalocker.Lock(cfg['file_games'], 'r', **lock_args) as f:
-        data = f.readlines()
-    return [Game(str=s.strip()) for s in data]
+    conn = get_db().conn
+    cur = conn.cursor()
+    cur.execute("SELECT games.id, games.test_data, games.player_data, games.cdate, game_players.bot_name, game_players.rank, game_players.error, game_players.player_index FROM games JOIN game_players ON games.id = game_players.game_id ORDER BY games.id, game_players.player_index")
+    rows = cur.fetchall()
+    
+    games = []
+    current_game_id = None
+    current_game_data = None
+    current_player_rows = []
+    
+    for row in rows:
+        game_id, test_data, player_data, cdate, bot_name, rank, error, p_idx = row
+        if game_id != current_game_id:
+            if current_game_id is not None:
+                games.append(Game.from_db_rows(current_game_id, *current_game_data, current_player_rows))
+            current_game_id = game_id
+            current_game_data = (test_data, player_data, cdate)
+            current_player_rows = []
+        current_player_rows.append((bot_name, rank, error, p_idx))
+    
+    if current_game_id is not None:
+        games.append(Game.from_db_rows(current_game_id, *current_game_data, current_player_rows))
+        
+    return games
 
 def save_all_game(games: List[Game]) -> None:
-    with portalocker.Lock(cfg['file_games'], 'w', **lock_args) as f:
-        for g in games:
-            f.write(str(g) + '\n')
+    conn = get_db().conn
+    conn.execute("DELETE FROM game_players")
+    conn.execute("DELETE FROM games")
+    conn.execute("DELETE FROM sqlite_sequence WHERE name='games'")
+    for g in games:
+        add_game(g)
+    conn.commit()
 
-# TODO: write to string first and then output with a single call?
 def save_db(bots: Dict[str, Bot]) -> None:
-    with portalocker.Lock(cfg['file_db'], 'w', **lock_args) as f:
-        for b in bots.values():
-            f.write(f'{str(b)}\n')
+    conn = get_db().conn
+    for b in bots.values():
+        conn.execute("INSERT OR REPLACE INTO bots (name, description, mu, sigma, games, errors, active, cdate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", b.to_row())
+    conn.commit()
 
 def load_db() -> Dict[str, Bot]:
-    if not os.path.exists(cfg['file_db']):
-        return {}
-    with portalocker.Lock(cfg['file_db'], 'r', **lock_args) as f:
-        data = f.readlines()
-    bots = [Bot.from_str(line.strip()) for line in data]
-    return {b.name: b for b in bots}    
+    conn = get_db().conn
+    cur = conn.cursor()
+    cur.execute("SELECT name, description, mu, sigma, games, errors, active, cdate FROM bots")
+    rows = cur.fetchall()
+    bots = [Bot.from_row(row) for row in rows]
+    return {b.name: b for b in bots}
 
 #endregion
 
@@ -381,31 +569,42 @@ def mode_run() -> None:
                     name = a[1]
                     new_name = a[2]
                     description = a[3]
+                    if name not in bots:
+                        print(f'Warning: Bot {name} not found for update')
+                        continue
                     bots[name].description = description
                     if new_name != name:
+                        conn = get_db().conn
+                        conn.execute("PRAGMA foreign_keys=OFF")
+                        conn.execute("UPDATE bots SET name = ?, description = ? WHERE name = ?", (new_name, description, name))
+                        conn.execute("UPDATE game_players SET bot_name = ? WHERE bot_name = ?", (new_name, name))
+                        conn.execute("PRAGMA foreign_keys=ON")
+                        conn.commit()
                         bots[new_name] = bots[name]
                         bots[new_name].name = new_name
                         del bots[name]
-                        games = load_all_games()
-                        for g in games:
-                            g.players = [s if s != name else new_name for s in g.players]
-                        save_all_game(games)
-                    save_db(bots)
+                    else:
+                        save_db(bots)
                 elif msg_type == 'STOP_BOT':
                     name = a[1]
-                    # TODO: add some error checking
+                    if name not in bots:
+                        print(f'Warning: Bot {name} not found to stop')
+                        continue
                     bots[name].active = 0
                     save_db(bots)
                 elif msg_type == 'REMOVE_BOT':
-                    games = load_all_games()
-                    games_no = len(games)
                     name = a[1]
-                    games = [g for g in games if name not in g.players]
-                    print(f'Removed {games_no - len(games)} games')
-                    del bots[name]
+                    conn = get_db().conn
+                    conn.execute("PRAGMA foreign_keys=OFF")
+                    conn.execute("DELETE FROM games WHERE id IN (SELECT game_id FROM game_players WHERE bot_name = ?)", (name,))
+                    conn.execute("DELETE FROM bots WHERE name = ?", (name,))
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    conn.commit()
+                    if name in bots:
+                        del bots[name]
                     print('Recalculating ranking')
+                    games = load_all_games()
                     bots = recalculate_ranking(bots, games)
-                    save_all_game(games)
                     save_db(bots)
                 else:
                     assert False, f'Unknown message type: {msg_type}'
@@ -776,8 +975,13 @@ def _main() -> None:
         global cfg
         cfg = load_config(CONFIG_FILE)
         assert cfg['version'] == __version__, 'Version of the config file doesn\'t match psyleague version'
+        migrate_if_needed()
     
-    args.func()
+    try:
+        args.func()
+    finally:
+        if db:
+            db.close()
 
 
 if __name__ == '__main__':
